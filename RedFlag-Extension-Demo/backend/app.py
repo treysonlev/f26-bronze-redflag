@@ -261,7 +261,7 @@ def _keyword_query(claim: str, max_words: int = 5) -> str:
     """
     words = re.findall(r"[A-Za-z0-9']+", claim)
     keep = [w for w in words
-            if len(w) > 3 and w.lower() not in _WIKI_STOPWORDS]
+            if len(w) > 3 and w.lower() not in _KEYWORD_STOPWORDS]
     return " ".join(keep[:max_words]) if keep else claim
 
 
@@ -276,7 +276,7 @@ def _shared_distinctive_words(claim: str, reviewed_claim: str) -> int:
         int: Number of shared distinctive words.
     """
     claim_words = {w for w in re.findall(r"[a-z0-9']+", claim.lower())
-                   if len(w) > 3 and w not in _WIKI_STOPWORDS}
+                   if len(w) > 3 and w not in _KEYWORD_STOPWORDS}
     reviewed_words = set(re.findall(r"[a-z0-9']+", reviewed_claim.lower()))
 
     shared = 0
@@ -395,12 +395,8 @@ def _fact_check_search(
     return sources
 
 
-# Wikipedia has a free search API, so we can look up the actual article for a
-# claim instead of trusting the LLM's memory. Results are memoized per claim.
-_wiki_cache = {}
-
-# Words too generic to prove an article is about the claim.
-_WIKI_STOPWORDS = {
+# Words too generic to help a keyword search or prove relevance.
+_KEYWORD_STOPWORDS = {
     "that", "this", "the", "with", "from", "have", "been", "were", "they",
     "their", "about", "into", "over", "after", "before", "said", "says",
     "claims", "claim", "told", "wrote", "posted", "post", "people",
@@ -409,73 +405,6 @@ _WIKI_STOPWORDS = {
     "would", "could", "should", "then", "than", "will", "just", "more",
     "most", "also", "very", "really", "things", "something", "nothing",
 }
-
-
-def _wiki_relevant(claim: str, title: str, snippet: str) -> bool:
-    """Keep a Wikipedia hit when a distinctive claim word appears in the
-    article title, or at least two appear (as whole words) in the snippet.
-    This rejects vague matches like 'force majeure' hitting an unrelated
-    war timeline while keeping e.g. 'vaccines...' -> a vaccine article.
-
-    Args:
-        claim (str): The claim being checked for a relevant article.
-        title (str): The Wikipedia search result title.
-        snippet (str): The search result snippet.
-
-    Returns:
-        bool: True if distinctive claim terms make the result relevant.
-    """
-    import html as htmllib
-    words = [w for w in re.findall(r"[a-z0-9']+", claim.lower())
-             if len(w) > 3 and w not in _WIKI_STOPWORDS]
-    if not words:
-        return False
-    title_l = title.lower()
-    if any(w in title_l or w.rstrip("s") in title_l for w in words):
-        return True
-    text = htmllib.unescape(re.sub(r"<[^>]+>", " ", snippet)).lower()
-    hits = sum(1 for w in words
-               if re.search(r"\b(%s|%s)\b" % (re.escape(w), re.escape(w.rstrip("s"))), text))
-    return hits >= 2
-
-
-def _wikipedia_source(claim: str) -> Optional[Dict[str, str]]:
-    """Find a relevant Wikipedia article to use as a reference source.
-
-    Args:
-        claim (str): The claim for which to find an article.
-
-    Returns:
-        Optional[Dict[str, str]]: The article name and URL, or None if no
-            relevant article is found.
-    """
-    if claim in _wiki_cache:
-        return _wiki_cache[claim]
-    source = None
-    try:
-        resp = requests.get(
-            "https://en.wikipedia.org/w/api.php",
-            params={
-                "action": "query", "list": "search", "format": "json",
-                "srsearch": claim, "srlimit": 3,
-            },
-            timeout=4,
-            headers={"User-Agent": "RedFlag-Extension/1.0"},
-        )
-        resp.raise_for_status()
-        for hit in resp.json().get("query", {}).get("search", []):
-            title = hit["title"]
-            if _wiki_relevant(claim, title, hit.get("snippet", "")):
-                source = {
-                    "name": f"Wikipedia: {title}",
-                    "url": "https://en.wikipedia.org/wiki/" + quote(title.replace(" ", "_")),
-                }
-                break
-    except (requests.RequestException, ValueError, KeyError):
-        source = None
-    _wiki_cache[claim] = source
-    return source
-
 
 
 def _add_sources(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -512,20 +441,17 @@ def _add_sources(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             and isinstance(s.get("url"), str)
             and s["url"].startswith(("https://", "http://"))
             and _url_resolves(s["url"])
-        ]
+        ][:3]
 
-        # PRIORITY 3: Wikipedia
-        wiki = _wikipedia_source(claim)
+        if cited:
+            finding["sources"] = cited
+            continue
 
-        if wiki and not any(
-            s["url"] == wiki["url"] for s in cited
-        ):
-            cited.append(wiki)
-
-        # PRIORITY 4: Search links as a fallback
-        finding["sources"] = (
-            cited[:3] or _search_sources(claim)
-        )
+        # PRIORITY 3: No verified source was found. Offer search links so the
+        # reader can look it up themselves, and mark the finding unverified so
+        # the UI can say the claim could not be verified by a reliable source.
+        finding["sources"] = _search_sources(claim)
+        finding["unverified"] = True
 
     return findings
 

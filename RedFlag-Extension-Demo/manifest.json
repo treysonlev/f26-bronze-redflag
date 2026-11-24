@@ -3,7 +3,7 @@
   "name": "RedFlag — Misinformation Alert Demo",
   "version": "1.0.0",
   "description": "Flags potentially misleading claims on webpages and explains why they need verification.",
-  "permissions": ["storage", "activeTab"],
+  "permissions": ["storage", "activeTab", "contextMenus"],
   "host_permissions": ["<all_urls>"],
   "background": {
     "service_worker": "background.js"
