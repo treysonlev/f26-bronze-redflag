@@ -79,9 +79,11 @@ def _cache_lookup(text: str) -> Optional[List[Dict[str, Any]]]:
     conn = get_connection()
     try:
         with conn, conn.cursor() as cur:
+            # The join returns one row per source; regroup those rows below by claim ID.
             cur.execute(
-                "SELECT claim, label, reason, flagtype, sources FROM claims "
-                "WHERE text_hash = %s ORDER BY id",
+                "SELECT c.id, c.claim, c.label, c.reason, c.flagtype, s.source_data "
+                "FROM claims AS c LEFT JOIN sources AS s ON s.claim_id = c.id "
+                "WHERE c.text_hash = %s ORDER BY c.id, s.id",
                 (_text_hash(text),),
             )
             rows = cur.fetchall()
@@ -89,18 +91,27 @@ def _cache_lookup(text: str) -> Optional[List[Dict[str, Any]]]:
         conn.close()
     if not rows:
         return None
-    return [
-        {
-            "flagged": True,
-            "claim": r[0],
-            "label": r[1] or "Potential misinformation",
-            "reason": r[2] or "The analysis service marked this claim for verification.",
-            "flagtype": r[3] if r[3] in llm.SUPPORTED_FLAGTYPES else "redflag",
-            "sources": r[4] if isinstance(r[4], list) else [],
-        }
-        for r in rows
-        if r[0]  # empty claim = "analyzed, nothing flagged" marker row
-    ]
+    # A claim can appear in several joined rows, one for each linked source.
+    findings = {}
+    for row in rows:
+        claim_id, claim, label, reason, flagtype, source_data = row
+        if not claim:  # empty claim = "analyzed, nothing flagged" marker row
+            continue
+        finding = findings.get(claim_id)
+        if finding is None:
+            finding = {
+                "flagged": True,
+                "claim": claim,
+                "label": label or "Potential misinformation",
+                "reason": reason or "The analysis service marked this claim for verification.",
+                "flagtype": flagtype if flagtype in llm.SUPPORTED_FLAGTYPES else "redflag",
+                "sources": [],
+            }
+            findings[claim_id] = finding
+        # Rebuild the sources list expected by the /analyze response.
+        if isinstance(source_data, dict):
+            finding["sources"].append(source_data)
+    return list(findings.values())
 
 
 def _persist_finding(text: str, finding: Dict[str, Any]) -> None:
@@ -117,18 +128,33 @@ def _persist_finding(text: str, finding: Dict[str, Any]) -> None:
     conn = get_connection()
     try:
         with conn, conn.cursor() as cur:
+            # Save the claim first to get the ID used by its source rows.
             cur.execute(
-                "INSERT INTO claims (claim, label, reason, text_hash, flagtype, sources) "
-                "VALUES (%s, %s, %s, %s, %s, %s::jsonb)",
+                "INSERT INTO claims "
+                "(claim, label, correctness, reason, text_hash, flagtype) "
+                "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
                 (
                     finding.get("claim", ""),
                     finding.get("label", ""),
+                    # Keep unverified or missing LLM verdicts as SQL NULL.
+                    {"true": 1.0, "false": 0.0}.get(finding.get("result")),
                     finding.get("reason", ""),
                     _text_hash(text),
                     finding.get("flagtype", "redflag"),
-                    json.dumps(finding.get("sources", [])),
                 ),
             )
+            claim_id = cur.fetchone()[0]
+            sources = finding.get("sources", [])
+            if isinstance(sources, list):
+                # Attach every source to this claim; the unique constraint skips retries.
+                for source in sources:
+                    if isinstance(source, dict):
+                        cur.execute(
+                            "INSERT INTO sources (claim_id, source_data) "
+                            "VALUES (%s, %s::jsonb) "
+                            "ON CONFLICT (claim_id, source_data) DO NOTHING",
+                            (claim_id, json.dumps(source)),
+                        )
     finally:
         conn.close()
 
@@ -148,7 +174,6 @@ def _analyze_response(
     """
     if not findings:
         return jsonify({"flagged": False})
-    findings = _add_sources(findings)
     if len(findings) == 1:
         return jsonify(findings[0])
     return jsonify({"findings": findings})
@@ -502,6 +527,8 @@ def analyze() -> Union[Response, Tuple[Response, int]]:
         # 3) The LLM screens the whole passage and decides what else to flag.
         try:
             findings.extend(llm.analyze_text(text))
+            # Add links before saving so the database and response use the same sources.
+            findings = _add_sources(findings)
         except Exception as error:
             print("LLM analysis failed:", error)
             if findings:
@@ -520,6 +547,7 @@ def analyze() -> Union[Response, Tuple[Response, int]]:
                         if finding["flagtype"] != "biasstar":
                             _persist_finding(text, finding)
                 else:
+                    # Save a "no findings" result (currently an empty claim row)
                     _persist_finding(text, {"claim": "", "label": "", "reason": "", "flagtype": ""})
         except Exception as error:
             print("Database write failed:", error)
