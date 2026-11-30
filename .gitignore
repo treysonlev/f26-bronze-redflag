@@ -27,3 +27,4 @@ gradle-app.setting
 # Python temp files that are inconsequential to track
 __pycache__/
 *.pyc
+**/.venv/
