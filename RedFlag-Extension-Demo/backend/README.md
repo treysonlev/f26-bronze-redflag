@@ -1,4 +1,40 @@
 # Backend Setup for Demo
+
+## One-command local demo setup
+
+Run `start_demo.py` with the path to the script from your current directory
+(or its absolute path). For example, from the repository root:
+
+```sh
+python RedFlag-Extension-Demo/backend/start_demo.py
+```
+
+Use `python3` instead of `python` on systems where that is the Python 3 command.
+The launcher finds project files relative to itself, so the shell does not need
+to be in the backend folder.
+
+The launcher checks Python, Docker, the Docker engine, and Docker Compose; creates
+the Docker and backend `.env` files from their examples when missing; prompts for
+an LLM API key if the backend file still has the example value; creates
+`backend/.venv`; installs backend dependencies; starts PostgreSQL; and runs the
+Flask backend in the foreground after confirming its status endpoint responds.
+Docker must be installed and running; the launcher cannot install Docker or start
+Docker Desktop for you.
+
+Before starting Flask, the launcher checks the database's RedFlag cache tables,
+columns, indexes, constraints, and known legacy demo tables. A new empty database
+is valid. If it finds an outdated schema, it lists the affected tables and asks
+before dropping them. Confirming permanently deletes the rows in those tables;
+declining leaves the database unchanged and cancels startup. The launcher checks
+schema compatibility, not whether the cache contains any particular data rows.
+
+It does not load the browser extension. Follow the printed instructions to load
+`RedFlag-Extension-Demo` manually in Chrome. Press Ctrl+C to stop the backend;
+the database container stays running. To stop it, run `docker compose down` from
+the `docker` folder.
+
+## Previous instructions for demo setup
+
 0) Optional, only if you want the database:
     * from the repo's docker folder run: 'cp .env.example .env' then 'docker compose up -d'. 
     * The backend still runs w/o it, it just cannot save claims w/o it.
