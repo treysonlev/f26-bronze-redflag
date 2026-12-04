@@ -11,6 +11,15 @@ display: "RedFlag backend is running!", if it doesn't, it's not running.
 4) Make sure the server keeps running, as for now, the backend only runs locally until we find a hosted backend
 5) Happy running the backend
 
+## Database cache tables
+
+When started with `python app.py`, the backend initializes the analysis cache:
+
+- `claims` stores each flagged phrase.
+- `sources` stores one JSON source per row. Each row has its own generated ID
+  and a `claim_id` foreign key, so a claim can have multiple sources. Deleting
+  a claim also deletes its sources.
+
 # llm.py
 
 This is a script that simply has 2 functions, get_client() and chat()
