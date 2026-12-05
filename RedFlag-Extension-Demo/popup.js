@@ -1,4 +1,5 @@
 const enabledInput = document.getElementById("enabled");
+const selectionInput = document.getElementById("selection");
 const scanButton = document.getElementById("scan");
 const title = document.getElementById("status-title");
 const copy = document.getElementById("status-copy");
@@ -24,8 +25,9 @@ function showCount(count, status = "") {
 }
 
 async function load() {
-  const settings = await chrome.storage.local.get({ enabled: true });
+  const settings = await chrome.storage.local.get({ enabled: true, selectionAnalysis: true });
   enabledInput.checked = settings.enabled;
+  selectionInput.checked = settings.selectionAnalysis;
   scanButton.disabled = !settings.enabled;
   try {
     const status = await messageTab({ type: "REDFLAG_STATUS" });
@@ -45,6 +47,16 @@ enabledInput.addEventListener("change", async () => {
   try {
     const result = await messageTab({ type: "REDFLAG_SET_ENABLED", enabled });
     showCount(result.count);
+  } catch {}
+});
+
+selectionInput.addEventListener("change", async () => {
+  const selectionAnalysis = selectionInput.checked;
+  // background.js listens to storage.onChanged and enables/disables the
+  // right-click menu; the content script clears the Selection tab when off.
+  await chrome.storage.local.set({ selectionAnalysis });
+  try {
+    await messageTab({ type: "REDFLAG_SET_SELECTION_ENABLED", enabled: selectionAnalysis });
   } catch {}
 });
 
