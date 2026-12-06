@@ -251,12 +251,102 @@ def _google_fact_check_sources(claim: str) -> List[Dict[str, str]]:
     if not api_key:
         return []
 
+    sources = _fact_check_search(api_key, claim, min_similarity=0.55)
+    if not sources:
+        # Fact-checkers index claims under their own wording, so a verbatim
+        # sentence often matches nothing ("Walt Disney used cryogenics
+        # technology to freeze himself" -> 0 hits, but "Walt Disney
+        # cryogenics" -> Snopes). The API ANDs all query words, so retry with
+        # progressively shorter keyword queries. Stop at 3 words: a 2-word
+        # query like "walt disney" is too broad and returns unrelated claims.
+        for length in (5, 3):
+            keywords = _keyword_query(claim, length)
+            if not keywords or keywords.lower() == claim.lower():
+                continue
+            sources = _fact_check_search(
+                api_key, keywords, min_similarity=0.55,
+                min_shared_words=2, match_text=claim,
+            )
+            if sources:
+                break
+
+    return sources
+
+
+def _keyword_query(claim: str, max_words: int = 5) -> str:
+    """Reduce a claim sentence to its most distinctive keywords for search.
+
+    Args:
+        claim (str): The claim sentence to reduce.
+        max_words (int): Maximum number of keywords to keep.
+
+    Returns:
+        str: Distinctive words in original order, or the original claim if
+            nothing can be stripped.
+    """
+    words = re.findall(r"[A-Za-z0-9']+", claim)
+    keep = [w for w in words
+            if len(w) > 3 and w.lower() not in _KEYWORD_STOPWORDS]
+    return " ".join(keep[:max_words]) if keep else claim
+
+
+def _shared_distinctive_words(claim: str, reviewed_claim: str) -> int:
+    """Count distinctive claim words that also appear in a reviewed claim.
+
+    Args:
+        claim (str): The claim being checked.
+        reviewed_claim (str): A claim text returned by the Fact Check API.
+
+    Returns:
+        int: Number of shared distinctive words.
+    """
+    claim_words = {w for w in re.findall(r"[a-z0-9']+", claim.lower())
+                   if len(w) > 3 and w not in _KEYWORD_STOPWORDS}
+    reviewed_words = set(re.findall(r"[a-z0-9']+", reviewed_claim.lower()))
+
+    shared = 0
+    for word in claim_words:
+        # Prefix matching on word stems so inflected variants count:
+        # "cryogenics" matches "cryonic", "frozen" matches "freeze" via
+        # their shared prefix of at least five characters.
+        stem = word[:5]
+        if any(r == word or r.startswith(stem) or word.startswith(r[:5])
+               for r in reviewed_words):
+            shared += 1
+    return shared
+
+
+def _fact_check_search(
+    api_key: str,
+    query: str,
+    min_similarity: float,
+    min_shared_words: int = 0,
+    match_text: str = "",
+) -> List[Dict[str, str]]:
+    """Run one Fact Check Tools search and collect matching review links.
+
+    Args:
+        api_key (str): Google API key for the Fact Check Tools API.
+        query (str): Search query sent to the API.
+        min_similarity (float): Minimum wording similarity (0-1) between the
+            claim and a reviewed claim for its reviews to be accepted.
+        min_shared_words (int): Alternative acceptance rule for keyword
+            retries: accept a reviewed claim sharing at least this many
+            distinctive words, since paraphrases score low on similarity.
+        match_text (str): Original claim to compare reviewed claims against
+            for relevance. Defaults to the search query itself.
+
+    Returns:
+        List[Dict[str, str]]: Up to three relevant fact-check sources, or an
+            empty list if none are available.
+    """
+    match_text = (match_text or query).lower().strip()
     try:
         response = requests.get(
             "https://factchecktools.googleapis.com/v1alpha1/claims:search",
             params={
                 "key": api_key,
-                "query": claim[:300],
+                "query": query[:300],
                 "languageCode": "en",
                 "pageSize": 10,
             },
@@ -281,15 +371,20 @@ def _google_fact_check_sources(claim: str) -> List[Dict[str, str]]:
         if not reviewed_claim:
             continue
 
-        # Basic relevance screening.
-        # Similar wording does not guarantee identical meaning.
+        # Basic relevance screening: accept near-verbatim wording, or (for
+        # keyword retries) enough shared distinctive words, because a
+        # paraphrase like "frozen in cryonic chamber" scores low on raw
+        # similarity against "used cryogenics technology to freeze himself".
         similarity = SequenceMatcher(
             None,
-            claim.lower().strip(),
+            match_text,
             reviewed_claim.lower().strip()
         ).ratio()
 
-        if similarity < 0.55:
+        if similarity < min_similarity and not (
+            min_shared_words
+            and _shared_distinctive_words(match_text, reviewed_claim) >= min_shared_words
+        ):
             continue
 
         for review in result.get("claimReview", []):
@@ -325,84 +420,16 @@ def _google_fact_check_sources(claim: str) -> List[Dict[str, str]]:
     return sources
 
 
-# Wikipedia has a free search API, so we can look up the actual article for a
-# claim instead of trusting the LLM's memory. Results are memoized per claim.
-_wiki_cache = {}
-
-# Words too generic to prove an article is about the claim.
-_WIKI_STOPWORDS = {
+# Words too generic to help a keyword search or prove relevance.
+_KEYWORD_STOPWORDS = {
     "that", "this", "the", "with", "from", "have", "been", "were", "they",
     "their", "about", "into", "over", "after", "before", "said", "says",
     "claims", "claim", "told", "wrote", "posted", "post", "people",
     "readers", "followers", "account", "officials", "experts", "study",
+    "used", "uses", "using", "make", "makes", "made", "like", "likes",
+    "would", "could", "should", "then", "than", "will", "just", "more",
+    "most", "also", "very", "really", "things", "something", "nothing",
 }
-
-
-def _wiki_relevant(claim: str, title: str, snippet: str) -> bool:
-    """Keep a Wikipedia hit when a distinctive claim word appears in the
-    article title, or at least two appear (as whole words) in the snippet.
-    This rejects vague matches like 'force majeure' hitting an unrelated
-    war timeline while keeping e.g. 'vaccines...' -> a vaccine article.
-
-    Args:
-        claim (str): The claim being checked for a relevant article.
-        title (str): The Wikipedia search result title.
-        snippet (str): The search result snippet.
-
-    Returns:
-        bool: True if distinctive claim terms make the result relevant.
-    """
-    import html as htmllib
-    words = [w for w in re.findall(r"[a-z0-9']+", claim.lower())
-             if len(w) > 3 and w not in _WIKI_STOPWORDS]
-    if not words:
-        return False
-    title_l = title.lower()
-    if any(w in title_l or w.rstrip("s") in title_l for w in words):
-        return True
-    text = htmllib.unescape(re.sub(r"<[^>]+>", " ", snippet)).lower()
-    hits = sum(1 for w in words
-               if re.search(r"\b(%s|%s)\b" % (re.escape(w), re.escape(w.rstrip("s"))), text))
-    return hits >= 2
-
-
-def _wikipedia_source(claim: str) -> Optional[Dict[str, str]]:
-    """Find a relevant Wikipedia article to use as a reference source.
-
-    Args:
-        claim (str): The claim for which to find an article.
-
-    Returns:
-        Optional[Dict[str, str]]: The article name and URL, or None if no
-            relevant article is found.
-    """
-    if claim in _wiki_cache:
-        return _wiki_cache[claim]
-    source = None
-    try:
-        resp = requests.get(
-            "https://en.wikipedia.org/w/api.php",
-            params={
-                "action": "query", "list": "search", "format": "json",
-                "srsearch": claim, "srlimit": 3,
-            },
-            timeout=4,
-            headers={"User-Agent": "RedFlag-Extension/1.0"},
-        )
-        resp.raise_for_status()
-        for hit in resp.json().get("query", {}).get("search", []):
-            title = hit["title"]
-            if _wiki_relevant(claim, title, hit.get("snippet", "")):
-                source = {
-                    "name": f"Wikipedia: {title}",
-                    "url": "https://en.wikipedia.org/wiki/" + quote(title.replace(" ", "_")),
-                }
-                break
-    except (requests.RequestException, ValueError, KeyError):
-        source = None
-    _wiki_cache[claim] = source
-    return source
-
 
 
 def _add_sources(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -439,20 +466,17 @@ def _add_sources(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             and isinstance(s.get("url"), str)
             and s["url"].startswith(("https://", "http://"))
             and _url_resolves(s["url"])
-        ]
+        ][:3]
 
-        # PRIORITY 3: Wikipedia
-        wiki = _wikipedia_source(claim)
+        if cited:
+            finding["sources"] = cited
+            continue
 
-        if wiki and not any(
-            s["url"] == wiki["url"] for s in cited
-        ):
-            cited.append(wiki)
-
-        # PRIORITY 4: Search links as a fallback
-        finding["sources"] = (
-            cited[:3] or _search_sources(claim)
-        )
+        # PRIORITY 3: No verified source was found. Offer search links so the
+        # reader can look it up themselves, and mark the finding unverified so
+        # the UI can say the claim could not be verified by a reliable source.
+        finding["sources"] = _search_sources(claim)
+        finding["unverified"] = True
 
     return findings
 

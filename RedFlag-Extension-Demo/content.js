@@ -12,6 +12,7 @@
   const CORNERS = ["top-left", "top-right", "bottom-left", "bottom-right"];
 
   let enabled = true;
+  let selectionEnabled = true;
   let findings = [];
   let scanTimer;
   let scanning = false;
@@ -21,6 +22,9 @@
   let trustScore = null;
   let scanVersion = 0;
   let restartScan = false;
+  let activeTab = "scan";
+  let selectionResult = null; // { text, status, findings, reply } | null
+  let selectionBusy = false;
   const responseCache = new Map();
 
   async function analyze(text) {
@@ -84,7 +88,8 @@
         flagtype: normalizeFlagType(item.flagtype ?? item.flag_type ?? item.type),
         sources: Array.isArray(item.sources)
           ? item.sources.filter(s => s && typeof s === "object")
-          : []
+          : [],
+        unverified: item.unverified === true
       }));
   }
 
@@ -348,27 +353,91 @@
     panel.setAttribute("aria-label", "RedFlag scan results");
     panel.innerHTML = `
       <div class="rf-panel-head"><div class="rf-brand"><span aria-hidden="true">⚑</span> RedFlag</div><button class="rf-close" aria-label="Close results">×</button></div>
-      <div class="rf-summary"></div>
-      <section class="rf-exchange" aria-label="Example analysis request and response">
-        <h3>Example analysis request and response</h3>
-        <strong>Text sent to backend</strong><pre class="rf-query">No request yet.</pre>
-        <strong>Response received</strong><pre class="rf-response">No response yet.</pre>
-        <p class="rf-scan-status" role="status"></p>
-      </section>
-      <div class="rf-list"></div>
+      <div class="rf-tabs" role="tablist">
+        <button class="rf-tab" role="tab" data-tab="scan" type="button">Page Scan</button>
+        <button class="rf-tab" role="tab" data-tab="selection" type="button">Selection</button>
+      </div>
+      <div class="rf-pane" data-pane="scan">
+        <div class="rf-summary"></div>
+        <section class="rf-exchange" aria-label="Example analysis request and response">
+          <h3>Example analysis request and response</h3>
+          <strong>Text sent to backend</strong><pre class="rf-query">No request yet.</pre>
+          <strong>Response received</strong><pre class="rf-response">No response yet.</pre>
+          <p class="rf-scan-status" role="status"></p>
+        </section>
+        <div class="rf-list"></div>
+      </div>
+      <div class="rf-pane" data-pane="selection">
+        <div class="rf-selection" aria-live="polite"></div>
+      </div>
       <div class="rf-disclaimer">Demo screening only. A flag means “verify this claim,” not an automatic final verdict.</div>`;
     panel.querySelector(".rf-close").addEventListener("click", () => panel.classList.remove("rf-open"));
+    panel.querySelectorAll(".rf-tab").forEach(tab =>
+      tab.addEventListener("click", () => { activeTab = tab.dataset.tab; updateUI(); }));
     document.documentElement.append(panel, launcher, makeTrustBadge(savedCorner));
     updateUI();
   }
 
   function openPanel(index) {
     const panel = document.getElementById("redflag-panel");
+    if (Number.isInteger(index)) activeTab = "scan";
     panel?.classList.add("rf-open");
+    updateUI();
     if (Number.isInteger(index)) {
       panel?.querySelectorAll(".rf-item, .bs-item, .sw-item")[index]
         ?.scrollIntoView({ block: "nearest" });
     }
+  }
+
+  // Right-click "Analyze with RedFlag": send the highlighted text to /analyze
+  // and show the result in the panel's Selection tab.
+  async function analyzeSelection() {
+    const text = window.getSelection()?.toString().trim() ?? "";
+    if (!text) return 0;
+    selectionResult = { text, status: "Analyzing selection…", findings: [], reply: null };
+    selectionBusy = true;
+    activeTab = "selection";
+    openPanel();
+    try {
+      const serverReply = await analyze(text);
+      selectionResult.findings = extractFindings(serverReply);
+      selectionResult.reply = displayResponse(serverReply);
+      selectionResult.status = selectionResult.findings.length
+        ? `${selectionResult.findings.length} claim${selectionResult.findings.length === 1 ? "" : "s"} may need verification.`
+        : "No claims were flagged in the selected text.";
+    } catch (error) {
+      selectionResult.status = `Analysis failed: ${error.message}`;
+      console.error("RedFlag selection analysis failed:", error);
+    } finally {
+      selectionBusy = false;
+      updateUI();
+    }
+    return selectionResult.findings.length;
+  }
+
+  function selectionPaneHTML() {
+    if (!selectionEnabled)
+      return `<div class="rf-empty">Selection analysis is off. Enable it in the RedFlag extension popup.</div>`;
+    if (!selectionResult)
+      return `<div class="rf-empty">Highlight text on the page, right-click, and choose “Analyze with RedFlag”.</div>`;
+    const items = selectionResult.findings.length
+      ? selectionResult.findings.map(item => {
+        const itemClass = item.flagtype === "biasstar" ? "bs" : item.flagtype === "signal" ? "sw" : "rf";
+        const sources = Array.isArray(item.sources) && item.sources.length
+          ? `<div class="rf-sources">${item.sources
+            .filter(s => s && typeof s.url === "string" && /^https?:\/\//i.test(s.url))
+            .map(s => `<a href="${escapeHTML(s.url)}" target="_blank" rel="noopener noreferrer">${escapeHTML(s.name || "Source")}</a>`)
+            .join("<span aria-hidden=\"true\"> · </span>")}</div>`
+          : "";
+        const unverified = item.unverified
+          ? `<div class="rf-unverified">Claim cannot be verified by reliable source</div>` : "";
+        return `<article class="${itemClass}-item"><div class="${itemClass}-item-title">${escapeHTML(item.label)}</div><div class="rf-claim">“${escapeHTML(item.claim)}”</div><div class="rf-reason">${escapeHTML(item.reason)}</div>${sources}${unverified}</article>`;
+      }).join("")
+      : "";
+    return `
+      <div class="rf-selection-quote">“${escapeHTML(selectionResult.text.slice(0, 1000))}${selectionResult.text.length > 1000 ? "…" : ""}”</div>
+      <p class="rf-scan-status" role="status">${escapeHTML(selectionResult.status)}</p>
+      ${items}`;
   }
 
   function updateUI() {
@@ -379,6 +448,18 @@
     launcher.style.display = enabled ? "flex" : "none";
     if (!enabled) panel.classList.remove("rf-open");
     launcher.querySelector(".rf-count").textContent = String(findings.length);
+
+    // Tab/pane visibility.
+    panel.querySelectorAll(".rf-tab").forEach(tab => {
+      const active = tab.dataset.tab === activeTab;
+      tab.classList.toggle("rf-tab-active", active);
+      tab.setAttribute("aria-selected", String(active));
+    });
+    panel.querySelectorAll(".rf-pane").forEach(pane => {
+      pane.style.display = pane.dataset.pane === activeTab ? "" : "none";
+    });
+    panel.querySelector(".rf-selection").innerHTML = selectionPaneHTML();
+
     panel.querySelector(".rf-summary").textContent = findings.length
       ? `${findings.length} claim${findings.length === 1 ? "" : "s"} may need verification on this page.`
       : scanning ? "Analyzing visible page text…" : "No claims were flagged by the analysis response.";
@@ -392,7 +473,9 @@
             .map(s => `<a href="${escapeHTML(s.url)}" target="_blank" rel="noopener noreferrer">${escapeHTML(s.name || "Source")}</a>`)
             .join("<span aria-hidden=\"true\"> · </span>")}</div>`
           : "";
-        return `<article class="${itemClass}-item" data-index="${index}"><div class="${itemClass}-item-title">${escapeHTML(item.label)}</div><div class="rf-claim">“${escapeHTML(item.claim)}”</div><div class="rf-reason">${escapeHTML(item.reason)}</div>${sources}</article>`;
+        const unverified = item.unverified
+          ? `<div class="rf-unverified">Claim cannot be verified by reliable source</div>` : "";
+        return `<article class="${itemClass}-item" data-index="${index}"><div class="${itemClass}-item-title">${escapeHTML(item.label)}</div><div class="rf-claim">“${escapeHTML(item.claim)}”</div><div class="rf-reason">${escapeHTML(item.reason)}</div>${sources}${unverified}</article>`;
       }).join("")
       : `<div class="rf-empty">Results returned by the analysis service appear here.</div>`;
 
@@ -436,10 +519,25 @@
       sendResponse({ enabled, count: findings.length, scanning, status: scanStatus });
       return false;
     }
+    if (message.type === "REDFLAG_ANALYZE_SELECTION") {
+      analyzeSelection().then(count => sendResponse({ count, status: selectionResult?.status ?? "" }));
+      return true; // Asynchronous response after the analysis finishes.
+    }
+    if (message.type === "REDFLAG_SET_SELECTION_ENABLED") {
+      selectionEnabled = Boolean(message.enabled);
+      if (!selectionEnabled) {
+        selectionResult = null;
+        if (activeTab === "selection") activeTab = "scan";
+      }
+      updateUI();
+      sendResponse({ selectionEnabled });
+      return false;
+    }
   });
 
-  chrome.storage.local.get({ enabled: true, autoScan: true, trustCorner: "top-right" }).then(settings => {
+  chrome.storage.local.get({ enabled: true, autoScan: true, trustCorner: "top-right", selectionAnalysis: true }).then(settings => {
     enabled = settings.enabled;
+    selectionEnabled = settings.selectionAnalysis;
     makeUI(settings.trustCorner);
     if (enabled && settings.autoScan) scanPage();
   });
